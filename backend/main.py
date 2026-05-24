@@ -41,38 +41,46 @@ FRONTEND_DIR = PROJECT_ROOT / "frontend"
 if FRONTEND_DIR.exists():
     app.mount("/frontend", StaticFiles(directory=str(FRONTEND_DIR)), name="frontend")
 
+
 async def trading_engine_loop():
     """Background task to drive trading logic independently of web/socket traffic."""
     while True:
         try:
             with SessionLocal() as db:
+                # Reconcile first — verify broker is the source of truth.
+                # Detects any external closes (margin call, TP/SL hit while
+                # loop was delayed, manual close from MT5 terminal) within
+                # one tick cycle (~1 second).
+                trade_executor.reconcile_with_mt5(db)
+
                 bot_status.current_message = "Collecting real-time MT5 price data..."
                 tick = mt5_connector.get_tick()
                 bot_status.last_tick = tick
-                
+
                 bot_status.current_message = "Analyzing momentum structure..."
                 trade_executor.update_trade(tick["last"], db)
-                
+
                 # Always update the signal data so UI stays fresh
                 candles_m15 = mt5_connector.get_candles("M15")
                 candles_h1 = mt5_connector.get_candles("H1")
                 candles_h4 = mt5_connector.get_candles("H4")
-                
+
                 bot_status.current_message = "Running 39-feature ensemble..."
                 signal = generate_signal(candles_m15, candles_h1, candles_h4)
                 bot_status.last_full_signal = signal
                 bot_status.last_signal = signal["signal"]
                 bot_status.last_conf = signal["confidence"]
-                
+
                 print(f"[AI ENGINE] Signal Loop Active. Confidence: {signal['confidence']}%")
-                
+
                 if trade_executor.active_trade is None and trade_executor.auto_trade_enabled:
                     bot_status.current_message = "Trade confidence ready"
                     print(f"[AI ENGINE] Evaluated signal: {signal['signal']} (Confidence: {signal['confidence']}%) - Threshold: {settings.confidence_threshold}%")
                     trade_executor.maybe_open_trade(signal, tick["last"], db)
                 else:
                     bot_status.current_message = "Trade confidence ready"
-                    await asyncio.sleep(1) # Slow down if no trade needed
+                    await asyncio.sleep(1)  # Slow down if no trade needed
+
         except Exception as e:
             bot_status.current_message = f"Engine Error: {str(e)[:30]}..."
             await asyncio.sleep(2)
@@ -129,7 +137,7 @@ async def ws_status(websocket: WebSocket):
                     "balance": acc.get("balance"),
                     "equity": acc.get("equity"),
                     "message": bot_status.current_message,
-                    "session": detect_market_session()
+                    "session": detect_market_session(),
                 }
             )
             await asyncio.sleep(1)
