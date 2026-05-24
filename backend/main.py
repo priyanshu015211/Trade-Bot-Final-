@@ -1,4 +1,5 @@
 import asyncio
+import time as _time
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket
@@ -41,16 +42,39 @@ FRONTEND_DIR = PROJECT_ROOT / "frontend"
 if FRONTEND_DIR.exists():
     app.mount("/frontend", StaticFiles(directory=str(FRONTEND_DIR)), name="frontend")
 
+# ---------------------------------------------------------------------------
+# Candle fetch throttle cache
+# Minimum seconds between fetches per timeframe. M15 candles close every
+# 900s, H1 every 3600s, H4 every 14400s — fetching every second is wasteful.
+# We re-check M15 every 60s, H1 every 5m, H4 every 10m to catch new closes
+# quickly without hammering the MT5 API.
+# ---------------------------------------------------------------------------
+_FETCH_INTERVAL: dict[str, int] = {"M15": 60, "H1": 300, "H4": 600}
+_last_fetch_at: dict[str, float] = {"M15": 0.0, "H1": 0.0, "H4": 0.0}
+_candle_cache: dict[str, list] = {"M15": [], "H1": [], "H4": []}
+
+
+def _get_candles_cached(tf: str) -> list:
+    """Return cached candles, fetching from MT5 only when the interval has elapsed."""
+    if (_time.monotonic() - _last_fetch_at[tf]) >= _FETCH_INTERVAL[tf]:
+        _candle_cache[tf] = mt5_connector.get_candles(tf)
+        _last_fetch_at[tf] = _time.monotonic()
+    return _candle_cache[tf]
+
 
 async def trading_engine_loop():
     """Background task to drive trading logic independently of web/socket traffic."""
+    # Tracks the open time of the last M15 candle we ran the signal on.
+    # Signal only re-runs when a new candle has closed — not on every tick.
+    last_signal_candle_time: int = 0
+
     while True:
         try:
             with SessionLocal() as db:
-                # Reconcile first — verify broker is the source of truth.
-                # Detects any external closes (margin call, TP/SL hit while
-                # loop was delayed, manual close from MT5 terminal) within
-                # one tick cycle (~1 second).
+                # 1. Reconcile first — verify broker is the source of truth.
+                #    Detects any external closes (margin call, TP/SL hit while
+                #    loop was delayed, manual close from MT5 terminal) within
+                #    one tick cycle (~1 second).
                 trade_executor.reconcile_with_mt5(db)
 
                 bot_status.current_message = "Collecting real-time MT5 price data..."
@@ -60,26 +84,38 @@ async def trading_engine_loop():
                 bot_status.current_message = "Analyzing momentum structure..."
                 trade_executor.update_trade(tick["last"], db)
 
-                # Always update the signal data so UI stays fresh
-                candles_m15 = mt5_connector.get_candles("M15")
-                candles_h1 = mt5_connector.get_candles("H1")
-                candles_h4 = mt5_connector.get_candles("H4")
+                # 2. Fetch M15 candles on interval (every 60s max).
+                #    Use the second-to-last bar as the latest *closed* candle —
+                #    the last bar is still forming.
+                candles_m15 = _get_candles_cached("M15")
+                latest_closed_time = candles_m15[-2]["time"] if len(candles_m15) >= 2 else 0
 
-                bot_status.current_message = "Running 39-feature ensemble..."
-                signal = generate_signal(candles_m15, candles_h1, candles_h4)
-                bot_status.last_full_signal = signal
-                bot_status.last_signal = signal["signal"]
-                bot_status.last_conf = signal["confidence"]
+                # 3. Only re-run the full signal ensemble when a new M15
+                #    candle has actually closed. Avoids running the 39-feature
+                #    model on stale data every second.
+                if latest_closed_time > last_signal_candle_time:
+                    last_signal_candle_time = latest_closed_time
 
-                print(f"[AI ENGINE] Signal Loop Active. Confidence: {signal['confidence']}%")
+                    candles_h1 = _get_candles_cached("H1")
+                    candles_h4 = _get_candles_cached("H4")
 
-                if trade_executor.active_trade is None and trade_executor.auto_trade_enabled:
-                    bot_status.current_message = "Trade confidence ready"
-                    print(f"[AI ENGINE] Evaluated signal: {signal['signal']} (Confidence: {signal['confidence']}%) - Threshold: {settings.confidence_threshold}%")
-                    trade_executor.maybe_open_trade(signal, tick["last"], db)
+                    bot_status.current_message = "Running 39-feature ensemble..."
+                    signal = generate_signal(candles_m15, candles_h1, candles_h4)
+                    bot_status.last_full_signal = signal
+                    bot_status.last_signal = signal["signal"]
+                    bot_status.last_conf = signal["confidence"]
+
+                    print(f"[AI ENGINE] New M15 candle — Signal: {signal['signal']} Confidence: {signal['confidence']}%")
+
+                    if trade_executor.active_trade is None and trade_executor.auto_trade_enabled:
+                        bot_status.current_message = "Trade confidence ready"
+                        print(f"[AI ENGINE] Evaluated signal: {signal['signal']} (Confidence: {signal['confidence']}%) - Threshold: {settings.confidence_threshold}%")
+                        trade_executor.maybe_open_trade(signal, tick["last"], db)
+                    else:
+                        bot_status.current_message = "Trade confidence ready"
                 else:
+                    # No new candle — tick update only, skip signal recompute
                     bot_status.current_message = "Trade confidence ready"
-                    await asyncio.sleep(1)  # Slow down if no trade needed
 
         except Exception as e:
             bot_status.current_message = f"Engine Error: {str(e)[:30]}..."
