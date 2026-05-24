@@ -267,6 +267,19 @@ class TradeExecutor:
             result = mt5.order_send(request)
             if result and result.retcode == mt5.TRADE_RETCODE_DONE:
                 logger.info(f"Live MT5 trade manually closed: ticket={ticket}")
+            else:
+                # Broker rejected the close — raise instead of falling through.
+                # active_trade is intentionally left intact so the position
+                # stays tracked. reconcile_with_mt5 will verify it next tick.
+                error_msg = result.comment if result else str(mt5.last_error())
+                error_code = result.retcode if result else -1
+                logger.error(
+                    f"Manual close FAILED for ticket={ticket}: "
+                    f"[{error_code}] {error_msg}"
+                )
+                raise ValueError(
+                    f"Broker rejected manual close (code {error_code}): {error_msg}"
+                )
 
         trade["trade_state"] = "closed_manual"
         if trade["signal"] == "BUY":

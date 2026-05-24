@@ -38,8 +38,15 @@ def manual_close(db: Session = Depends(get_db)):
         price = tick["last"]
     except Exception:
         raise HTTPException(status_code=503, detail="MT5 not connected")
-    
-    trade = trade_executor.manual_close_trade(price, db)
+
+    try:
+        trade = trade_executor.manual_close_trade(price, db)
+    except ValueError as e:
+        # Broker rejected the close order — surface the reason to the frontend.
+        # active_trade is intentionally left intact inside manual_close_trade
+        # so the position stays tracked and reconcile can verify it next tick.
+        raise HTTPException(status_code=502, detail=str(e))
+
     if trade is None:
         raise HTTPException(status_code=400, detail="No active trade")
     return trade
@@ -60,7 +67,6 @@ def trade_status(db: Session = Depends(get_db)):
         if maybe is None:
             return {"trade_state": "waiting"}
 
-        # Use mt5 to get latest price if possible
         current_price = maybe.get("current_price")
         try:
             tick = mt5_connector.get_tick()
@@ -69,7 +75,6 @@ def trade_status(db: Session = Depends(get_db)):
             pass
 
         opened = maybe["opened_at"]
-        # Ensure 'opened' has timezone info for subtraction
         if opened and opened.tzinfo is None:
             opened = opened.replace(tzinfo=timezone.utc)
             
@@ -92,7 +97,6 @@ def trade_status(db: Session = Depends(get_db)):
 @router.get("/trade-history")
 def trade_history(db: Session = Depends(get_db)):
     try:
-        # Use explicit descending order on timestamp
         rows = db.query(TradeHistory).order_by(TradeHistory.timestamp.desc()).limit(100).all()
         return [
             {
